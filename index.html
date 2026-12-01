@@ -120,10 +120,10 @@ const SUPABASE_KEY = "sb_publishable_geCw3M9uwAlH2IZziIWdlQ_rFZqBEt6";
 const DEF = {
   seasonStart: "2026-11-27",
   seasonEnd: "2027-02-28",
-  seats: 2,
-  seatsWeek: {"0":3,"1":2,"2":2,"3":2,"4":2,"5":2,"6":3},
+  seats: 1,
+  seatsWeek: {"0":1,"1":1,"2":1,"3":1,"4":1,"5":1,"6":1},
   pre: 0, post: 0,
-  week: {"1":"","2":"15:00-17:30","3":"15:00-17:30, 19:00-21:30","4":"15:00-17:30","5":"15:00-17:30","6":"10:30-12:30, 14:00-16:30","0":"10:30-12:30, 14:00-16:30"},
+  week: {"1":"","2":"15:00-17:30","3":"15:00-17:30, 19:00-21:30","4":"15:00-17:30","5":"15:00-17:30","6":"10:30-12:30, 14:00-16:30 (3)","0":"10:30-12:30, 14:00-16:30 (3)"},
   special: "",
   wages: [{from:"2026-01-01", rate:13.90},{from:"2027-01-01", rate:14.60}],
   minijob: [{from:"2026-01-01", limit:603},{from:"2027-01-01", limit:633}]
@@ -135,7 +135,7 @@ const MON = ["Jan","Feb","März","Apr","Mai","Juni","Juli","Aug","Sep","Okt","No
 /* ---------- State ---------- */
 const S = {
   token:null, uid:null, me:null, isOwner:false, loaded:false, offline:false, authMode:"login",
-  settings:null, staff:{}, signups:{}, adjust:{},
+  settings:null, staff:{}, signups:{}, adjust:{}, payments:{},
   tab:"plan", weekStart:null, busy:false, stale:false
 };
 
@@ -170,11 +170,14 @@ function parseRanges(str){
   if(!str) return [];
   const out = [];
   for(const part of String(str).split(/[,;]/)){
-    const p = part.trim(); if(!p) continue;
+    let p = part.trim(); if(!p) continue;
+    let seats = null;
+    const sm = p.match(/\((\d{1,2})\)\s*$/);
+    if(sm){ seats = Math.max(1, +sm[1]); p = p.slice(0, sm.index).trim(); }
     const m = p.split(/\s*[-–]\s*/);
     if(m.length !== 2) continue;
     const a = normTime(m[0]), b = normTime(m[1]);
-    if(a && b && toMin(b) > toMin(a)) out.push({from:a, to:b});
+    if(a && b && toMin(b) > toMin(a)) out.push({from:a, to:b, seats});
   }
   return out;
 }
@@ -187,12 +190,10 @@ function parseSpecial(text){
     let key;
     if(l.includes(".")&&/^\d{1,2}\./.test(l)) key = `${m[3]}-${pad(m[2])}-${pad(m[1])}`;
     else key = `${m[1]}-${m[2]}-${m[3]}`;
-    let rest = m[4].trim(), seats = null, add = false;
-    const sm = rest.match(/\((\d{1,2})\)\s*$/);
-    if(sm){ seats = +sm[1]; rest = rest.slice(0, sm.index).trim(); }
+    let rest = m[4].trim(), add = false;
     if(rest.startsWith("+")){ add = true; rest = rest.slice(1).trim(); }
     const closed = /geschlossen|^zu\b|kein/i.test(rest);
-    map[key] = {ranges: closed ? [] : parseRanges(rest), add, seats, closed};
+    map[key] = {ranges: closed ? [] : parseRanges(rest), add, closed};
   }
   return map;
 }
@@ -212,12 +213,13 @@ function shiftsFor(date){
   if(date in sp){ const s = sp[date]; ranges = s.closed ? [] : s.add ? [...base, ...s.ranges] : s.ranges; }
   ranges = [...ranges].sort((x,y)=>toMin(x.from)-toMin(y.from));
   const pre = +c.pre||0, post = +c.post||0;
+  const dflt = Math.max(1, +((c.seatsWeek||{})[String(parseYmd(date).getDay())] || c.seats) || 1);
   return ranges.map((r,i) => {
     let a = toMin(r.from), b = toMin(r.to);
     if(i===0) a -= pre;
     if(i===ranges.length-1) b += post;
     a = Math.max(0,a);
-    return {idx:i, date, key:`${date}_${r.from.replace(":","")}`, from:fromMin(a), to:fromMin(Math.min(b,24*60)), hours:(Math.min(b,24*60)-a)/60};
+    return {idx:i, date, key:`${date}_${r.from.replace(":","")}`, from:fromMin(a), to:fromMin(Math.min(b,24*60)), hours:(Math.min(b,24*60)-a)/60, seats: r.seats || dflt};
   });
 }
 function shiftByKey(key){
@@ -253,14 +255,8 @@ function claims(key){
   out.sort((a,b)=>a.ts-b.ts || (a.uid<b.uid?-1:1));
   return out;
 }
-function seatsForDate(date){
-  const c = cfg(), sp = specialMap()[date];
-  if(sp && sp.seats) return sp.seats;
-  const w = (c.seatsWeek||{})[String(parseYmd(date).getDay())];
-  return Math.max(1, +(w || c.seats) || 1);
-}
 function seatsOf(key){
-  const c = claims(key), n = seatsForDate(key.split("_")[0]);
+  const c = claims(key), sh = shiftByKey(key), n = sh ? sh.seats : 1;
   return {confirmed:c.slice(0,n), waiting:c.slice(n), n};
 }
 function nameOf(uid){ return S.staff[uid]?.name || "Unbekannt"; }
@@ -268,6 +264,24 @@ function hoursFor(uid, shift){
   const a = S.adjust[`${uid}|${shift.key}`];
   return (typeof a === "number") ? a : shift.hours;
 }
+/* Minijob-Sperre: geplanter Verdienst im Monat (bestätigt + Warteliste) */
+function monthPlanned(uid, month){
+  let sum = 0;
+  for(const key of Object.keys(S.signups[uid]?.slots || {})){
+    const sh = shiftByKey(key); if(!sh || monthKey(sh.date) !== month) continue;
+    sum += hoursFor(uid, sh) * rateFor(sh.date);
+  }
+  return sum;
+}
+function minijobApplies(uid){ return !S.staff[uid]?.is_boss; }
+function wouldExceed(uid, sh){
+  if(!minijobApplies(uid)) return false;
+  const m = monthKey(sh.date);
+  return monthPlanned(uid, m) + sh.hours*rateFor(sh.date) > minijobFor(m) + 0.005;
+}
+/* Gehaltszahlungen */
+function payItems(uid){ return S.payments[uid] || []; }
+function paidFor(uid, month){ return payItems(uid).filter(p => !month || p.month === month).reduce((s,p)=>s + (+p.amount||0), 0); }
 
 /* Statistik je Person */
 function statsFor(uid){
@@ -287,6 +301,9 @@ function statsFor(uid){
     st.list.push({sh, wait:false, h, money});
   }
   st.list.sort((a,b)=>a.sh.key<b.sh.key?-1:1);
+  for(const p of payItems(uid)) st.months[p.month] = st.months[p.month] || {hours:0, money:0, earned:0};
+  st.paid = 0; st.open = 0;
+  for(const [mk,x] of Object.entries(st.months)){ x.paid = paidFor(uid, mk); x.open = Math.max(0, Math.round((x.earned - x.paid)*100)/100); st.paid += x.paid; st.open += x.open; }
   return st;
 }
 
@@ -313,7 +330,7 @@ const ERR = {
   PIN_UNGUELTIG:"Die PIN muss aus 4 bis 8 Ziffern bestehen.", NAME_VERGEBEN:"Diesen Namen gibt es schon. Bitte Nachnamen dazuschreiben.",
   FALSCH:"Name oder PIN falsch.", GESPERRT:"Zu viele Fehlversuche. Bitte 15 Minuten warten.",
   SCHICHT_BEGONNEN:"Diese Schicht hat schon angefangen.", NICHT_ERLAUBT:"Das darf nur die Chefin.",
-  SCHICHT_UNGUELTIG:"Unbekannte Schicht.", STUNDEN_UNGUELTIG:"Ungültige Stundenzahl."
+  SCHICHT_UNGUELTIG:"Unbekannte Schicht.", STUNDEN_UNGUELTIG:"Ungültige Stundenzahl.", BETRAG_UNGUELTIG:"Ungültiger Betrag."
 };
 class ApiError extends Error { constructor(code){ super(ERR[code] || "Etwas ist schiefgelaufen. Bitte nochmal versuchen."); this.code = code; } }
 async function api(fn, args){
@@ -352,6 +369,7 @@ async function refresh(){
     const staff = {}; for(const p of st.staff) staff[p.id] = p; S.staff = staff;
     const su = {}; for(const x of st.signups){ (su[x.s] = su[x.s] || {slots:{}}).slots[x.k] = x.t; } S.signups = su;
     const ad = {}; for(const x of st.adjust) ad[`${x.s}|${x.k}`] = +x.h; S.adjust = ad;
+    const pay = {}; for(const x of (st.payments||[])) (pay[x.s] = pay[x.s] || []).push({id:x.id, month:x.m, amount:+x.a, at:+x.t}); S.payments = pay;
     S.loaded = true; S.offline = false;
   }catch(e){
     if(e.code === "OFFLINE") S.offline = true;
@@ -371,6 +389,7 @@ async function act(fn, args, okMsg){
 async function claim(key){
   const sh = shiftByKey(key); if(!sh || isStarted(sh)) return;
   if(S.signups[S.uid]?.slots?.[key]) return;
+  if(wouldExceed(S.uid, sh)){ const mk = monthKey(sh.date); toast(`Geht nicht: Damit wärst du im ${monthLabel(mk)} über der Minijob-Grenze von ${eur(minijobFor(mk))}.`); return; }
   if(await act("sp_claim", {p_key:key})){
     const {confirmed} = seatsOf(key);
     toast(confirmed.some(c=>c.uid===S.uid) ? "Eingetragen ✓" : "Auf der Warteliste – du rückst nach, wenn jemand frei macht.");
@@ -381,6 +400,48 @@ async function release(uid, key){
 }
 async function saveAdjust(uid, key, val){
   await act("sp_set_adjust", {p_key:key, p_staff:uid, p_hours:val}, "Stunden gespeichert");
+}
+function payModal(uid){
+  const st = statsFor(uid);
+  const months = Object.keys(st.months).sort();
+  const items = [...payItems(uid)].sort((a,b)=>b.at-a.at);
+  let h = `<h2 style="margin-top:0">Gehalt ${esc(nameOf(uid))}</h2><div class="tablewrap"><table><tr><th>Monat</th><th class="num">Verdient</th><th class="num">Bezahlt</th><th class="num">Ausstehend</th><th></th></tr>`;
+  if(!months.length) h += `<tr><td colspan="5" class="muted">Noch keine Schichten.</td></tr>`;
+  for(const m of months){
+    const x = st.months[m];
+    const actBtn = x.open > 0.005 ? `<button class="btn sm" data-pay="${m}">Bezahlt ✓</button>` : (x.earned > 0 ? `<span class="pill ok">bezahlt</span>` : "");
+    h += `<tr><td>${monthLabel(m)}</td><td class="num">${eur(x.earned)}</td><td class="num">${eur(x.paid)}</td><td class="num">${x.open>0.005?`<b>${eur(x.open)}</b>`:eur(0)}</td><td class="num">${actBtn}</td></tr>`;
+  }
+  h += `</table></div><p class="muted small">Verdient = nur bereits gearbeitete Schichten. Mehr als ausstehend kann nicht als bezahlt eingetragen werden.</p>`;
+  if(items.length){
+    h += `<h3 style="font-size:14px;margin:12px 0 4px">Zahlungen</h3><table>`;
+    for(const p of items) h += `<tr><td>${monthLabel(p.month)}<br><span class="muted small">eingetragen am ${new Date(p.at).toLocaleDateString("de-DE")}</span></td><td class="num">${eur(p.amount)}</td><td class="num"><button class="btn ghost sm" data-unpay="${esc(p.id)}">Löschen</button></td></tr>`;
+    h += `</table>`;
+  }
+  h += `<div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn ghost" data-x>Schließen</button></div>`;
+  modal(h, (el, close) => {
+    el.querySelector("[data-x]").onclick = close;
+    el.querySelectorAll("[data-pay]").forEach(b => b.onclick = () => {
+      const m = b.dataset.pay, open = st.months[m].open;
+      modal(`<h2 style="margin-top:0">${esc(nameOf(uid))} · ${monthLabel(m)}</h2><p class="muted small">Ausstehend: ${eur(open)}</p><label for="payAmt">Bezahlter Betrag (€)</label><input id="payAmt" type="number" inputmode="decimal" step="0.01" min="0" value="${open.toFixed(2)}">
+        <div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn ghost" data-x>Abbrechen</button><button class="btn" data-ok>Als bezahlt speichern</button></div>`, (el2, close2) => {
+        el2.querySelector("[data-x]").onclick = () => { close2(); payModal(uid); };
+        el2.querySelector("[data-ok]").onclick = async () => {
+          const v = Math.round(parseFloat(String(el2.querySelector("#payAmt").value).replace(",","."))*100)/100;
+          if(!(v > 0)){ toast("Bitte Betrag eingeben"); return; }
+          if(v > open + 0.005){ toast(`Zu viel – ausstehend sind nur ${eur(open)}`); return; }
+          close2();
+          if(await act("sp_pay_add", {p_staff:uid, p_month:m, p_amount:v}, `${eur(v)} als bezahlt eingetragen ✓`)) payModal(uid);
+        };
+      });
+    });
+    el.querySelectorAll("[data-unpay]").forEach(b => b.onclick = () => {
+      const id = b.dataset.unpay;
+      confirmBox("Diese Zahlung löschen? Der Betrag zählt dann wieder als ausstehend.", "Löschen", async () => {
+        if(await act("sp_pay_delete", {p_id:id}, "Zahlung gelöscht")) payModal(uid);
+      });
+    });
+  });
 }
 
 /* ---------- Render ---------- */
@@ -464,6 +525,7 @@ function renderPlan(){
       let btn = "";
       if(!started){
         if(mineIdx>=0 || mineWait) btn = `<button class="btn bad sm" data-release="${sh.key}" ${S.busy?"disabled":""}>Austragen</button>`;
+        else if(wouldExceed(S.uid, sh)) btn = `<span class="pill bad">Minijob-Grenze erreicht</span>`;
         else if(confirmed.length < n) btn = `<button class="btn sm" data-claim="${sh.key}" ${S.busy?"disabled":""}>Eintragen</button>`;
         else btn = `<button class="btn sec sm" data-claim="${sh.key}" ${S.busy?"disabled":""}>Warteliste</button>`;
       } else if(past) btn = `<span class="pill ok">Erledigt</span>`;
@@ -487,7 +549,7 @@ function renderPlan(){
     }
     h += `</div>`;
   }
-  h += `<p class="muted small" style="text-align:center;margin-top:14px">Eingetragene Schichten kann nur die Person selbst wieder freigeben (oder die Chefin). Ist eine Schicht voll, kommst du auf die Warteliste und rückst automatisch nach.</p>`;
+  h += `<p class="muted small" style="text-align:center;margin-top:14px">Eingetragene Schichten kann nur die Person selbst wieder freigeben (oder die Chefin). Ist eine Schicht voll, kommst du auf die Warteliste und rückst automatisch nach. Wer im Monat die Minijob-Grenze erreicht, kann in diesem Monat keine weiteren Schichten übernehmen.</p>`;
   return h;
 }
 
@@ -501,17 +563,21 @@ function renderMe(){
       <div class="kpi"><b>${hrs(st.hours)}</b><span>eingetragen (${st.shifts} Schichten)</span></div>
       <div class="kpi"><b>${eur(st.planned)}</b><span>voraussichtlicher Verdienst</span></div>
       <div class="kpi"><b>${eur(st.earned)}</b><span>bereits verdient (${hrs(st.earnedHours)})</span></div>
+      <div class="kpi"><b>${eur(st.paid)}</b><span>schon ausgezahlt</span></div>
+      <div class="kpi"><b>${eur(st.open)}</b><span>noch auszuzahlen</span></div>
       <div class="kpi"><b>${weekCount}×</b><span>diese Woche eingetragen</span></div>
     </div>
     <p class="muted small" style="margin-bottom:0">Bis 31.12.2026: ${eur(rateFor("2026-12-31"))}/Std. · ab 1.1.2027: ${eur(rateFor("2027-01-01"))}/Std. (Mindestlohn). Alle Beträge brutto.</p></div>`;
   const months = Object.keys(st.months).sort();
   if(months.length){
-    h += `<div class="card"><h2>Pro Monat</h2><div class="tablewrap"><table><tr><th>Monat</th><th class="num">Std.</th><th class="num">Voraussichtl.</th><th class="num">Verdient</th></tr>`;
+    h += `<div class="card"><h2>Pro Monat</h2><div class="tablewrap"><table><tr><th>Monat</th><th class="num">Std.</th><th class="num">Voraussichtl.</th><th class="num">Verdient</th><th class="num">Ausgezahlt</th></tr>`;
     for(const m of months){
-      const x = st.months[m], lim = minijobFor(m), over = x.money > lim;
-      h += `<tr><td>${monthLabel(m)} ${over?`<span class="pill warn" title="Minijob-Grenze ${eur(lim)}">über ${eur(lim)}</span>`:""}</td><td class="num">${hrs(x.hours)}</td><td class="num">${eur(x.money)}</td><td class="num">${eur(x.earned)}</td></tr>`;
+      const x = st.months[m], lim = minijobFor(m), over = x.money > lim + 0.005;
+      const payTxt = x.earned > 0 && x.open <= 0.005 ? `<span class="pill ok">bezahlt</span>` : (x.open > 0.005 ? `${eur(x.paid)}<br><span class="muted small">offen ${eur(x.open)}</span>` : eur(x.paid));
+      h += `<tr><td>${monthLabel(m)} ${over?`<span class="pill warn" title="Minijob-Grenze ${eur(lim)}">über ${eur(lim)}</span>`:""}</td><td class="num">${hrs(x.hours)}</td><td class="num">${eur(x.money)}</td><td class="num">${eur(x.earned)}</td><td class="num">${payTxt}</td></tr>`;
     }
-    h += `</table></div><p class="muted small">Minijob-Grenze: ${eur(minijobFor("2026-12"))}/Monat (2026), ${eur(minijobFor("2027-01"))}/Monat (ab 2027).</p></div>`;
+    const curM = monthKey(ymd(new Date())), rest = Math.max(0, minijobFor(curM) - monthPlanned(S.uid, curM));
+    h += `</table></div><p class="muted small">Minijob-Grenze: ${eur(minijobFor("2026-12"))}/Monat (2026), ${eur(minijobFor("2027-01"))}/Monat (ab 2027).${minijobApplies(S.uid)?` Im ${monthLabel(curM)} kannst du noch Schichten für <b>${eur(rest)}</b> übernehmen.`:""}</p></div>`;
   }
   const upcoming = st.list.filter(x=>!isStarted(x.sh));
   const done = st.list.filter(x=>isStarted(x.sh) && !x.wait);
@@ -537,8 +603,8 @@ function renderBoss(){
   const c = cfg();
   const uids = new Set([...Object.keys(S.staff), ...Object.keys(S.signups)]);
   const rows = [...uids].map(u => ({uid:u, name:nameOf(u), st:statsFor(u)})).sort((a,b)=>b.st.hours-a.st.hours);
-  let tHours=0, tPlan=0, tEarn=0; const months = {};
-  rows.forEach(r => { tHours+=r.st.hours; tPlan+=r.st.planned; tEarn+=r.st.earned;
+  let tHours=0, tPlan=0, tEarn=0, tPaid=0, tOpen=0; const months = {};
+  rows.forEach(r => { tHours+=r.st.hours; tPlan+=r.st.planned; tEarn+=r.st.earned; tPaid+=r.st.paid; tOpen+=r.st.open;
     for(const [m,x] of Object.entries(r.st.months)){ months[m]=months[m]||{hours:0,money:0,earned:0}; months[m].hours+=x.hours; months[m].money+=x.money; months[m].earned+=x.earned; } });
   // offene Plätze
   let openSeats = 0, openList = [];
@@ -555,18 +621,19 @@ function renderBoss(){
     <div class="kpi"><b>${hrs(tHours)}</b><span>eingetragene Stunden</span></div>
     <div class="kpi"><b>${eur(tPlan)}</b><span>voraussichtl. Lohnkosten</span></div>
     <div class="kpi"><b>${eur(tEarn)}</b><span>bereits angefallen</span></div>
-    <div class="kpi"><b>${eur(tPlan-tEarn)}</b><span>noch offen (geplant)</span></div>
+    <div class="kpi"><b>${eur(tPaid)}</b><span>Gehalt bereits bezahlt</span></div>
+    <div class="kpi"><b>${eur(tOpen)}</b><span>Gehalt ausstehend</span></div>
     <div class="kpi"><b>${openSeats}</b><span>unbesetzte Plätze (Zukunft)</span></div>
   </div><p class="muted small" style="margin-bottom:0">Brutto-Stundenlöhne ohne Arbeitgeber-Pauschalabgaben für Minijobs.</p></div>`;
 
-  h += `<div class="card"><h2>Pro Mitarbeiter</h2><div class="tablewrap"><table><tr><th>Name</th><th class="num">Schichten</th><th class="num">Std.</th><th class="num">Voraussichtl.</th><th class="num">Verdient</th></tr>`;
-  if(!rows.length) h += `<tr><td colspan="5" class="muted">Noch niemand angemeldet. Schick den Link in die WhatsApp-Gruppe.</td></tr>`;
+  h += `<div class="card"><h2>Pro Mitarbeiter</h2><div class="tablewrap"><table><tr><th>Name</th><th class="num">Std.</th><th class="num">Voraussichtl.</th><th class="num">Verdient</th><th class="num">Bezahlt</th><th class="num">Ausstehend</th></tr>`;
+  if(!rows.length) h += `<tr><td colspan="6" class="muted">Noch niemand angemeldet. Schick den Link in die WhatsApp-Gruppe.</td></tr>`;
   for(const r of rows){
     const overM = Object.entries(r.st.months).filter(([m,x]) => x.money > minijobFor(m)).map(([m])=>monthLabel(m));
     const phone = S.staff[r.uid]?.phone;
     h += `<tr><td><b>${esc(r.name)}</b>${r.uid===S.uid?' <span class="pill">Du</span>':""}${phone?`<br><span class="muted small">${esc(phone)}</span>`:""}${r.st.waiting?`<br><span class="pill warn">${r.st.waiting}× Warteliste</span>`:""}${overM.length?`<br><span class="pill bad">Minijob-Grenze überschritten: ${esc(overM.join(", "))}</span>`:""}
-      ${r.uid!==S.uid && S.staff[r.uid]?`<br><button class="btn ghost sm" style="margin-top:6px" data-resetpin="${r.uid}">PIN neu</button> <button class="btn bad sm" style="margin-top:6px" data-delstaff="${r.uid}">Löschen</button>`:""}</td>
-      <td class="num">${r.st.shifts}</td><td class="num">${hrs(r.st.hours)}</td><td class="num">${eur(r.st.planned)}</td><td class="num">${eur(r.st.earned)}</td></tr>`;
+      <br><button class="btn sec sm" style="margin-top:6px" data-paymodal="${r.uid}">💶 Gehalt</button>${r.uid!==S.uid && S.staff[r.uid]?` <button class="btn ghost sm" style="margin-top:6px" data-resetpin="${r.uid}">PIN neu</button> <button class="btn bad sm" style="margin-top:6px" data-delstaff="${r.uid}">Löschen</button>`:""}</td>
+      <td class="num">${hrs(r.st.hours)}<br><span class="muted small">${r.st.shifts} Schichten</span></td><td class="num">${eur(r.st.planned)}</td><td class="num">${eur(r.st.earned)}</td><td class="num">${eur(r.st.paid)}</td><td class="num">${r.st.open>0.005?`<span class="pill warn">${eur(r.st.open)}</span>`:(r.st.earned>0?`<span class="pill ok">bezahlt</span>`:eur(0))}</td></tr>`;
   }
   h += `</table></div><div class="row" style="margin-top:10px;flex-wrap:wrap"><button class="btn sec sm" id="copyCsv">Abrechnung kopieren (CSV)</button><span class="muted small">Alle bestätigten Schichten für die Lohnabrechnung</span></div></div>`;
 
@@ -584,10 +651,10 @@ function renderBoss(){
   const wk = c.week || {};
   const wdOrder = [1,2,3,4,5,6,0];
   h += `<div class="card"><h2>Einstellungen</h2>
-    <p class="muted small" style="margin-top:0">Öffnungszeiten je Wochentag. Mehrere Schichten mit Komma trennen (z. B. <i>10:00-15:00, 15:00-20:00</i>). Leer = geschlossen. Rechts: wie viele Leute pro Schicht.</p>
+    <p class="muted small" style="margin-top:0">Öffnungszeiten je Wochentag. Mehrere Schichten mit Komma trennen. Leer = geschlossen. Rechts: Standard-Anzahl Leute pro Schicht. Eine andere Anzahl für eine einzelne Schicht in Klammern dahinter, z. B. <i>10:30-12:30, 14:00-16:30 (3)</i> = früh Standard, später 3 Leute.</p>
     ${wdOrder.map(d=>`<label for="wk${d}">${WDL[d]}</label><div class="row"><input id="wk${d}" value="${esc(wk[String(d)]||"")}" placeholder="geschlossen" style="flex:1"><input id="ws${d}" type="number" min="1" max="20" value="${esc((c.seatsWeek||{})[String(d)]||c.seats||2)}" style="width:64px" aria-label="Personen ${WDL[d]}"><span class="muted small">Pers.</span></div>`).join("")}
     <label for="spec">Sondertage (eine Zeile pro Tag)</label>
-    <p class="muted small" style="margin:0 0 6px">Ersetzt die normalen Zeiten. Mit <b>+</b> werden Zeiten zusätzlich angehängt (z. B. Ferien), mit <b>(3)</b> am Ende gilt eine andere Personenzahl.</p>
+    <p class="muted small" style="margin:0 0 6px">Ersetzt die normalen Zeiten. Mit <b>+</b> werden Zeiten zusätzlich angehängt (z. B. Ferien), mit <b>(3)</b> direkt hinter einer Zeit gilt für diese Schicht eine andere Personenzahl.</p>
     <textarea id="spec" placeholder="24.12.2026 geschlossen&#10;31.12.2026 10:00-16:00">${esc(c.special||"")}</textarea>
     <div class="grid2">
       <div><label for="sS">Saisonstart</label><input type="date" id="sS" value="${esc(c.seasonStart)}"></div>
@@ -599,6 +666,7 @@ function renderBoss(){
     </div>
     <div style="margin-top:14px"><button class="btn" id="saveCfg">Einstellungen speichern</button></div>
     <p class="muted small">Tipp: Im Schichtplan kannst du bei vergangenen Schichten mit ✎ die tatsächlich gearbeiteten Stunden ändern (0 = nicht erschienen) und mit × jemanden austragen.</p></div>`;
+  h += `<div class="card"><h2>Einträge zurücksetzen</h2><p class="muted small" style="margin-top:0">Löscht alle Eintragungen und Wartelisten für Schichten, die noch nicht begonnen haben. Gearbeitete Schichten bleiben für die Abrechnung erhalten.</p><button class="btn bad" id="clearFuture">Alle noch nicht gearbeiteten Einträge löschen</button></div>`;
   return h;
 }
 
@@ -671,12 +739,15 @@ function bind(){
     if(!sS || !sE || sE < sS){ toast("Saisondaten prüfen"); return; }
     if(!(w1>0) || !(w2>0)){ toast("Lohn prüfen"); return; }
     const seatsWeek = {}; for(const d of [0,1,2,3,4,5,6]) seatsWeek[String(d)] = Math.max(1, parseInt($("#ws"+d).value)||1);
-    const data = { seasonStart:sS, seasonEnd:sE, seats:2, seatsWeek,
+    const data = { seasonStart:sS, seasonEnd:sE, seats:1, seatsWeek,
       pre:Math.max(0, parseInt($("#pre").value)||0), post:Math.max(0, parseInt($("#post").value)||0),
       week, special:$("#spec").value, wages:[{from:"2026-01-01",rate:w1},{from:"2027-01-01",rate:w2}], minijob:cfg().minijob, updatedAt:Date.now() };
     delete data.updatedAt;
     await act("sp_save_settings", {p_settings:data}, "Einstellungen gespeichert ✓");
   };
+  document.querySelectorAll("[data-paymodal]").forEach(b => b.onclick = () => payModal(b.dataset.paymodal));
+  const cf = $("#clearFuture");
+  if(cf) cf.onclick = () => confirmBox("Wirklich alle Eintragungen für noch nicht gearbeitete Schichten löschen? Alle müssen sich danach neu eintragen.", "Alle löschen", () => act("sp_clear_future", {}, "Offene Einträge gelöscht – alle können sich neu eintragen."));
   const cc = $("#copyCsv");
   if(cc) cc.onclick = async () => {
     const lines = ["Name;Datum;Von;Bis;Stunden;Stundenlohn;Betrag;Status"];

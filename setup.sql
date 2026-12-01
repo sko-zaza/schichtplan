@@ -228,3 +228,16 @@ grant execute on function
   public.sp_save_settings(text,jsonb), public.sp_set_adjust(text,text,uuid,numeric),
   public.sp_reset_pin(text,uuid,text), public.sp_delete_staff(text,uuid)
 to anon, authenticated;
+
+-- ---------- Ergänzung Dez. 2026: Gehaltszahlungen & Einträge zurücksetzen ----------
+-- (wurde bereits per Migration "payments_and_clear_future" eingespielt)
+create table if not exists public.sp_payments (
+  id uuid primary key default gen_random_uuid(),
+  staff_id uuid not null references public.sp_staff(id) on delete cascade,
+  month text not null check (month ~ '^\d{4}-\d{2}$'),
+  amount numeric(10,2) not null check (amount > 0),
+  created_at timestamptz not null default now()
+);
+alter table public.sp_payments enable row level security;
+revoke all on public.sp_payments from anon, authenticated;
+-- Funktionen sp_pay_add, sp_pay_delete, sp_clear_future und erweitertes sp_state: siehe Migration in Supabase.
